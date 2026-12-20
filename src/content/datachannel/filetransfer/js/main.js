@@ -24,6 +24,11 @@ const sendFileButton = document.querySelector('button#sendFile');
 
 let receiveBuffer = [];
 let receivedSize = 0;
+let onBufferedAmountLow = null;
+let abortCurrentTransfer = null;
+
+const HIGH_WATER_MARK = 256 * 1024;
+const LOW_WATER_MARK = 64 * 1024;
 
 let bytesPrev = 0;
 let timestampPrev = 0;
@@ -34,7 +39,9 @@ let bitrateMax = 0;
 sendFileButton.addEventListener('click', () => createConnection());
 fileInput.addEventListener('change', handleFileInputChange, false);
 abortButton.addEventListener('click', () => {
-  if (fileReader && fileReader.readyState === 1) {
+  if (abortCurrentTransfer) {
+    abortCurrentTransfer();
+  } else if (fileReader && fileReader.readyState === 1) {
     console.log('Abort read!');
     fileReader.abort();
   }
@@ -105,15 +112,71 @@ function sendData() {
   const chunkSize = 16384;
   fileReader = new FileReader();
   let offset = 0;
-  fileReader.addEventListener('error', error => console.error('Error reading file:', error));
-  fileReader.addEventListener('abort', event => console.log('File reading aborted:', event));
+  let isPaused = false;
+  let isAborted = false;
+
+  sendChannel.bufferedAmountLowThreshold = LOW_WATER_MARK;
+
+  const cleanupTransfer = () => {
+    if (sendChannel && onBufferedAmountLow) {
+      sendChannel.removeEventListener('bufferedamountlow', onBufferedAmountLow);
+    }
+    onBufferedAmountLow = null;
+    abortCurrentTransfer = null;
+  };
+
+  abortCurrentTransfer = () => {
+    if (isAborted) {
+      return;
+    }
+    isAborted = true;
+    isPaused = false;
+    cleanupTransfer();
+    if (fileReader && fileReader.readyState === 1) {
+      console.log('Abort read!');
+      fileReader.abort();
+    }
+    if (sendChannel) {
+      closeDataChannels();
+    }
+  };
+
+  onBufferedAmountLow = () => {
+    if (!isPaused || isAborted || !sendChannel || sendChannel.readyState !== 'open') {
+      return;
+    }
+    isPaused = false;
+    if (offset < file.size) {
+      readSlice(offset);
+    }
+  };
+  sendChannel.addEventListener('bufferedamountlow', onBufferedAmountLow);
+
+  fileReader.addEventListener('error', error => {
+    cleanupTransfer();
+    console.error('Error reading file:', error);
+  });
+  fileReader.addEventListener('abort', event => {
+    cleanupTransfer();
+    console.log('File reading aborted:', event);
+  });
   fileReader.addEventListener('load', e => {
+    if (isAborted || !sendChannel || sendChannel.readyState !== 'open') {
+      cleanupTransfer();
+      return;
+    }
     console.log('FileRead.onload ', e);
     sendChannel.send(e.target.result);
     offset += e.target.result.byteLength;
     sendProgress.value = offset;
     if (offset < file.size) {
-      readSlice(offset);
+      if (sendChannel.bufferedAmount >= HIGH_WATER_MARK) {
+        isPaused = true;
+      } else {
+        readSlice(offset);
+      }
+    } else {
+      cleanupTransfer();
     }
   });
   const readSlice = o => {
@@ -126,18 +189,38 @@ function sendData() {
 
 function closeDataChannels() {
   console.log('Closing data channels');
-  sendChannel.close();
-  console.log(`Closed data channel with label: ${sendChannel.label}`);
-  sendChannel = null;
+  if (statsInterval) {
+    clearInterval(statsInterval);
+    statsInterval = null;
+  }
+  receiveBuffer = [];
+  receivedSize = 0;
+  receiveBuffer = [];
+  if (sendChannel) {
+    if (onBufferedAmountLow) {
+      sendChannel.removeEventListener('bufferedamountlow', onBufferedAmountLow);
+      onBufferedAmountLow = null;
+    }
+    sendChannel.close();
+    console.log(`Closed data channel with label: ${sendChannel.label}`);
+    sendChannel = null;
+  }
+  abortCurrentTransfer = null;
+  fileReader = null;
   if (receiveChannel) {
+    receiveChannel.onmessage = null;
     receiveChannel.close();
     console.log(`Closed data channel with label: ${receiveChannel.label}`);
     receiveChannel = null;
   }
-  pc1.close();
-  pc2.close();
-  pc1 = null;
-  pc2 = null;
+  if (pc1) {
+    pc1.close();
+    pc1 = null;
+  }
+  if (pc2) {
+    pc2.close();
+    pc2 = null;
+  }
   console.log('Closed peer connections');
 
   // re-enable the file select
@@ -173,6 +256,7 @@ function receiveChannelCallback(event) {
   receiveChannel.onclose = onReceiveChannelStateChange;
 
   receivedSize = 0;
+  receiveBuffer = [];
   bitrateMax = 0;
   downloadAnchor.textContent = '';
   downloadAnchor.removeAttribute('download');
@@ -228,6 +312,7 @@ function onSendChannelStateChange() {
 function onError(error) {
   if (sendChannel) {
     console.error('Error in sendChannel:', error);
+    closeDataChannels();
     return;
   }
   console.log('Error in sendChannel which is already closed:', error);
